@@ -130,6 +130,9 @@
       let lastRect = null;           // Current logical rect (tracks live pan/zoom)
       let paintedRect = null;        // Rect corresponding to the crisp pixels currently painted on el.base
       let paintedSlideKey = '';      // `${deckId}:${page}` currently painted on el.base
+      let lastAnimatedSlideKey = '';
+      let lastAnimatedDeckId = '';
+      let lastAnimatedPage = 0;
       let paintedEffDpr = 1;
       let lastOrig = { w: 1920, h: 1080 };
       let lastStageW = 0;
@@ -399,6 +402,49 @@
         el.stage.classList.toggle('panning', isPanning);
       }
 
+      function clearSlideAnimation(node) {
+        if (!node) return;
+        clearTimeout(node._fluidTimer);
+        node.classList.remove('is-slide-entering', 'is-slide-next', 'is-slide-prev');
+      }
+
+      function triggerFluidSlide(node, dir = 0) {
+        if (!node) return;
+        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        const cls = dir > 0 ? 'is-slide-next' : (dir < 0 ? 'is-slide-prev' : 'is-slide-entering');
+        clearSlideAnimation(node);
+        void node.offsetWidth;
+        node.classList.add(cls);
+        const cleanup = () => {
+          node.classList.remove('is-slide-entering', 'is-slide-next', 'is-slide-prev');
+          node.removeEventListener('animationend', cleanup);
+        };
+        node.addEventListener('animationend', cleanup, { once: true });
+        node._fluidTimer = setTimeout(cleanup, 300);
+      }
+
+      function animateProjectorSlideIfChanged(deckId, pageNum) {
+        if (!deckId || !pageNum) {
+          lastAnimatedSlideKey = '';
+          lastAnimatedDeckId = '';
+          lastAnimatedPage = 0;
+          clearSlideAnimation(el.base);
+          return;
+        }
+        const nextKey = `${deckId}:${pageNum}`;
+        if (nextKey === lastAnimatedSlideKey) return;
+        let slideDir = 0;
+        if (lastAnimatedSlideKey && deckId === lastAnimatedDeckId && lastAnimatedPage > 0) {
+          slideDir = pageNum > lastAnimatedPage ? 1 : (pageNum < lastAnimatedPage ? -1 : 0);
+        }
+        lastAnimatedSlideKey = nextKey;
+        lastAnimatedDeckId = deckId;
+        lastAnimatedPage = pageNum;
+        if (Math.abs(state.zoom - 1) < 0.01) {
+          triggerFluidSlide(el.base, slideDir);
+        }
+      }
+
       function resetBaseTransform() {
         el.base.style.transform = '';
       }
@@ -416,6 +462,7 @@
         if (Math.abs(s - 1) < 0.001 && Math.abs(tx) < 0.5 && Math.abs(ty) < 0.5) {
           resetBaseTransform();
         } else {
+          clearSlideAnimation(el.base);
           el.base.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
         }
         positionProjectorVideos(lastRect);
@@ -458,6 +505,7 @@
         paintedRect = { ...rect };
         paintedEffDpr = effDpr;
         paintedSlideKey = `${state.deckId}:${state.page}`;
+        animateProjectorSlideIfChanged(state.deckId, state.page);
         drawOverlay();
       }
 
@@ -844,6 +892,7 @@
           lastRect = null;
           paintedRect = null;
           paintedSlideKey = '';
+          animateProjectorSlideIfChanged(null, 0);
           drawOverlay();
           return;
         }
@@ -1100,6 +1149,7 @@
                   paintedRect = { ...rect };
                   paintedEffDpr = effDpr;
                   paintedSlideKey = `${targetDeckId}:${pageNum}`;
+                  animateProjectorSlideIfChanged(targetDeckId, pageNum);
                   drawOverlay();
                 }
                 resolve();

@@ -8,7 +8,7 @@
   const NOTES_KEY = 'slidedeck_notes_v1';
   const BASE_URL_KEY = 'slidedeck_qr_base_v1';
   const MAX_STAGE_CACHE = 4;
-  const MAX_REMOTE_PREVIEW_CACHE = 16;
+  const MAX_REMOTE_PREVIEW_CACHE = 24;
   const TRAIL_TTL_MS = 380;
 
   const $ = (id) => document.getElementById(id);
@@ -228,8 +228,11 @@
   const stageSlideCache = new Map(); // key -> { canvas, w, h, deckId, page, origW, origH, ts }
   const remotePreviewCache = new Map(); // `${deckId}:${page}` -> { dataUrl, ts }
   const reviewerPreviewCache = new Map(); // `${deckId}:${page}` -> { dataUrl, ts } (Full-HD for teachers)
+  const remotePreviewInFlight = new Map(); // `${deckId}:${page}` -> Promise<string|null>
+  const reviewerPreviewInFlight = new Map(); // `${deckId}:${page}` -> Promise<string|null>
   const previewTimers = new Map(); // displayId -> timerId
   const previewGen = new Map(); // displayId -> number
+  const remotePrewarmTimers = new Map(); // deckId -> { id, isIdle }
   const remoteCardEls = new Map(); // displayId -> card refs
 
   let stageRect = null;
@@ -660,6 +663,12 @@
         v.canvas.height = 0;
         stageSlideCache.delete(k);
       }
+    }
+    const prewarmEntry = remotePrewarmTimers.get(deckId);
+    if (prewarmEntry) {
+      if (prewarmEntry.isIdle && typeof cancelIdleCallback === 'function') cancelIdleCallback(prewarmEntry.id);
+      else clearTimeout(prewarmEntry.id);
+      remotePrewarmTimers.delete(deckId);
     }
     for (const k of remotePreviewCache.keys()) {
       if (k.startsWith(`${deckId}:`)) remotePreviewCache.delete(k);
@@ -1427,6 +1436,7 @@
 
   function triggerFluidSlide(el, dir = 0) {
     if (!el) return;
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const cls = dir > 0 ? 'is-slide-next' : (dir < 0 ? 'is-slide-prev' : 'is-slide-entering');
     el.classList.remove('is-slide-entering', 'is-slide-next', 'is-slide-prev');
     void el.offsetWidth;
@@ -1440,26 +1450,10 @@
     el._fluidTimer = setTimeout(cleanup, 300);
   }
 
-  let lastMainStageKey = '';
-  let lastMainStageDeck = '';
-  let lastMainStagePage = 0;
   function renderMainStage() {
     const d = getActiveDisplay();
     const deck = getDeckById(d.deckId);
     updateStageToolbar();
-
-    const deckSig = deck ? `${d.id}:${deck.id}` : '';
-    const slideSig = deck ? `${deckSig}:${d.page}` : '';
-    const didSlideChange = !!(slideSig && slideSig !== lastMainStageKey);
-    let slideDir = 0;
-    if (didSlideChange) {
-      if (deckSig === lastMainStageDeck && lastMainStagePage > 0) {
-        slideDir = d.page > lastMainStagePage ? 1 : (d.page < lastMainStagePage ? -1 : 0);
-      }
-      lastMainStageKey = slideSig;
-      lastMainStageDeck = deckSig;
-      lastMainStagePage = d.page;
-    }
 
     const doc = deck ? pdfDocs.get(deck.id) : null;
     renderPdfToCanvas({
@@ -1486,14 +1480,20 @@
         if (r) { d.panX = r.panX; d.panY = r.panY; }
       },
       setOrig: (o) => { stageOrig = o; },
-      drawOverlayFn: () => drawOverlayLayer(dom.overlayCanvas, dom.stageWrap, stageRect, d),
-      onPainted: () => {
-        if (didSlideChange) triggerFluidSlide(dom.baseCanvas, slideDir);
-      }
+      drawOverlayFn: () => drawOverlayLayer(dom.overlayCanvas, dom.stageWrap, stageRect, d)
     });
 
     renderNextPreview(d, doc);
     if (!dom.fsModal.classList.contains('hidden')) renderFullscreenStage();
+  }
+
+  let lastFsStageKey = '';
+  let lastFsStageDeck = '';
+  let lastFsStagePage = 0;
+  function resetFsSlideMotion() {
+    lastFsStageKey = '';
+    lastFsStageDeck = '';
+    lastFsStagePage = 0;
   }
 
   function renderFullscreenStage() {
@@ -1503,6 +1503,21 @@
     dom.fsZoomReset.textContent = `${Math.round(d.zoom * 100)}%`;
     dom.fsLock.classList.toggle('is-active', d.locked);
     updateVideoButtons(d);
+
+    const deckSig = deck ? `${d.id}:${deck.id}` : '';
+    const slideSig = deck ? `${deckSig}:${d.page}` : '';
+    const didSlideChange = !!(slideSig && lastFsStageKey && slideSig !== lastFsStageKey);
+    let slideDir = 0;
+    if (slideSig && slideSig !== lastFsStageKey) {
+      if (deckSig === lastFsStageDeck && lastFsStagePage > 0) {
+        slideDir = d.page > lastFsStagePage ? 1 : (d.page < lastFsStagePage ? -1 : 0);
+      }
+      lastFsStageKey = slideSig;
+      lastFsStageDeck = deckSig;
+      lastFsStagePage = d.page;
+    } else if (!slideSig) {
+      resetFsSlideMotion();
+    }
 
     const doc = deck ? pdfDocs.get(deck.id) : null;
     renderPdfToCanvas({
@@ -1526,7 +1541,10 @@
       },
       setRect: (r) => { fsRect = r; },
       setOrig: (o) => { fsOrig = o; },
-      drawOverlayFn: () => drawOverlayLayer(dom.fsOverlayCanvas, dom.fsWrap, fsRect, d)
+      drawOverlayFn: () => drawOverlayLayer(dom.fsOverlayCanvas, dom.fsWrap, fsRect, d),
+      onPainted: () => {
+        if (didSlideChange) triggerFluidSlide(dom.fsBaseCanvas, slideDir);
+      }
     });
   }
 
@@ -1819,8 +1837,8 @@
       else updateStageToolbar();
       renderSlidePlaylist();
     }
+    sendRemoteState(d.id);
     if (imageChanged) scheduleRemotePreview(d.id);
-    else sendRemoteState(d.id);
   }
 
   function refreshActiveViews() {
@@ -2173,54 +2191,109 @@
     }
   }
 
+  function getCachedSlidePreview(deck, pageNum, { hd = false } = {}) {
+    if (!deck) return null;
+    const p = clamp(parseInt(pageNum, 10) || 1, 1, deck.pageCount || 1);
+    const cache = hd ? reviewerPreviewCache : remotePreviewCache;
+    const cached = cache.get(`${deck.id}:${p}`);
+    if (!cached) return null;
+    cached.ts = Date.now();
+    return cached.dataUrl;
+  }
+
   async function renderSlidePreviewDataUrl(deck, pageNum, { hd = false } = {}) {
     if (!deck) return null;
     const p = clamp(parseInt(pageNum, 10) || 1, 1, deck.pageCount || 1);
     const cache = hd ? reviewerPreviewCache : remotePreviewCache;
+    const inFlight = hd ? reviewerPreviewInFlight : remotePreviewInFlight;
     const cacheKey = `${deck.id}:${p}`;
     const cached = cache.get(cacheKey);
     if (cached) {
       cached.ts = Date.now();
       return cached.dataUrl;
     }
+    const existing = inFlight.get(cacheKey);
+    if (existing) return existing;
+
     const doc = pdfDocs.get(deck.id);
     if (!doc) return null;
-    try {
-      const maxDim = hd ? 2048 : 900;
-      const c = document.createElement('canvas');
-      if (isPptxDoc(doc)) {
-        const scale = Math.min(maxDim / Math.max(1, doc.slideWidth), maxDim / Math.max(1, doc.slideHeight));
-        c.width = Math.max(1, Math.round(doc.slideWidth * scale));
-        c.height = Math.max(1, Math.round(doc.slideHeight * scale));
-        const ctx = c.getContext('2d', { alpha: false });
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        doc.renderSlideToCanvas(p, ctx, c.width, c.height);
-      } else {
-        const page = await doc.getPage(p);
-        const vp0 = page.getViewport({ scale: 1 });
-        const scale = Math.min(maxDim / vp0.width, maxDim / vp0.height);
-        const vp = page.getViewport({ scale });
-        c.width = Math.max(1, Math.round(vp.width));
-        c.height = Math.max(1, Math.round(vp.height));
-        const ctx = c.getContext('2d', { alpha: false });
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.fillStyle = '#fff';
-        ctx.fillRect(0, 0, c.width, c.height);
-        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+
+    const task = (async () => {
+      try {
+        const maxDim = hd ? 2048 : 560;
+        const c = document.createElement('canvas');
+        if (isPptxDoc(doc)) {
+          const scale = Math.min(maxDim / Math.max(1, doc.slideWidth), maxDim / Math.max(1, doc.slideHeight));
+          c.width = Math.max(1, Math.round(doc.slideWidth * scale));
+          c.height = Math.max(1, Math.round(doc.slideHeight * scale));
+          const ctx = c.getContext('2d', { alpha: false });
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = hd ? 'high' : 'medium';
+          doc.renderSlideToCanvas(p, ctx, c.width, c.height);
+        } else {
+          const page = await doc.getPage(p);
+          const vp0 = page.getViewport({ scale: 1 });
+          const scale = Math.min(maxDim / vp0.width, maxDim / vp0.height);
+          const vp = page.getViewport({ scale });
+          c.width = Math.max(1, Math.round(vp.width));
+          c.height = Math.max(1, Math.round(vp.height));
+          const ctx = c.getContext('2d', { alpha: false });
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = hd ? 'high' : 'medium';
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, c.width, c.height);
+          await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        }
+        let dataUrl = c.toDataURL('image/webp', hd ? 0.90 : 0.68);
+        if (!dataUrl || !dataUrl.startsWith('data:image/webp')) {
+          dataUrl = c.toDataURL('image/jpeg', hd ? 0.92 : 0.70);
+        }
+        c.width = 0;
+        c.height = 0;
+        if (hd) putReviewerPreviewCache(cacheKey, dataUrl);
+        else putRemotePreviewCache(cacheKey, dataUrl);
+        return dataUrl;
+      } catch (_) {
+        return null;
+      } finally {
+        inFlight.delete(cacheKey);
       }
-      let dataUrl = c.toDataURL('image/webp', hd ? 0.90 : 0.80);
-      if (!dataUrl || !dataUrl.startsWith('data:image/webp')) {
-        dataUrl = c.toDataURL('image/jpeg', hd ? 0.92 : 0.80);
+    })();
+
+    inFlight.set(cacheKey, task);
+    return task;
+  }
+
+  function scheduleRemotePrewarm(deck, currentPage) {
+    if (!deck || !state.remoteConns.size || (deck.pageCount || 0) < 2) return;
+    const prev = remotePrewarmTimers.get(deck.id);
+    if (prev) {
+      if (prev.isIdle && typeof cancelIdleCallback === 'function') cancelIdleCallback(prev.id);
+      else clearTimeout(prev.id);
+      remotePrewarmTimers.delete(deck.id);
+    }
+
+    const targets = [];
+    if (currentPage < deck.pageCount) targets.push(currentPage + 1);
+    if (currentPage > 1) targets.push(currentPage - 1);
+    if (!targets.length) return;
+
+    const run = async () => {
+      remotePrewarmTimers.delete(deck.id);
+      for (const p of targets) {
+        if (!state.remoteConns.size || !pdfDocs.has(deck.id)) return;
+        const key = `${deck.id}:${p}`;
+        if (remotePreviewCache.has(key) || remotePreviewInFlight.has(key)) continue;
+        await renderSlidePreviewDataUrl(deck, p, { hd: false });
       }
-      c.width = 0;
-      c.height = 0;
-      if (hd) putReviewerPreviewCache(cacheKey, dataUrl);
-      else putRemotePreviewCache(cacheKey, dataUrl);
-      return dataUrl;
-    } catch (_) {
-      return null;
+    };
+
+    if (typeof requestIdleCallback === 'function') {
+      const id = requestIdleCallback(() => { run(); }, { timeout: 120 });
+      remotePrewarmTimers.set(deck.id, { id, isIdle: true });
+    } else {
+      const id = setTimeout(() => { run(); }, 35);
+      remotePrewarmTimers.set(deck.id, { id, isIdle: false });
     }
   }
 
@@ -2495,7 +2568,10 @@
         conn.on('open', () => {
           dom.peerStatusText.textContent = `มือถือเชื่อมต่อแล้ว (${state.remoteConns.size})`;
           sendHostMeta(conn);
-          state.displays.forEach((d) => sendRemotePreview(d.id, conn));
+          state.displays.forEach((d) => {
+            sendRemoteState(d.id, conn);
+            sendRemotePreview(d.id, conn);
+          });
         });
         conn.on('data', (data) => handleRemoteCmd(data));
         conn.on('close', () => {
@@ -2572,14 +2648,14 @@
   function scheduleRemotePreview(displayId) {
     if (!state.remoteConns.size && !state.reviewerConns.size) return;
     const prev = previewTimers.get(displayId);
-    if (prev) clearTimeout(prev);
-    previewTimers.set(displayId, setTimeout(() => {
+    if (prev) {
+      clearTimeout(prev);
       previewTimers.delete(displayId);
-      sendRemotePreview(displayId);
-    }, 45));
+    }
+    sendRemotePreview(displayId);
   }
 
-  async function sendRemotePreview(displayId, targetConn) {
+  function sendRemotePreview(displayId, targetConn) {
     if (!state.remoteConns.size && !state.reviewerConns.size && !targetConn) return;
     const d = getDisplayById(displayId) || getActiveDisplay();
     if (!d) return;
@@ -2591,13 +2667,6 @@
     const targetIsReviewer = !!(targetConn && state.reviewerConns.has(targetConn));
     const needRemote = targetConn ? !targetIsReviewer : state.remoteConns.size > 0;
     const needReviewer = targetConn ? targetIsReviewer : state.reviewerConns.size > 0;
-
-    const [remoteDataUrl, reviewerDataUrl] = await Promise.all([
-      needRemote && deck ? renderSlidePreviewDataUrl(deck, d.page, { hd: false }) : Promise.resolve(null),
-      needReviewer && deck ? renderSlidePreviewDataUrl(deck, d.page, { hd: true }) : Promise.resolve(null)
-    ]);
-
-    if (!targetConn && previewGen.get(d.id) !== gen) return;
 
     const hasVideo = getSlideVideosForDisplay(d).length > 0;
     const baseMsg = {
@@ -2618,18 +2687,51 @@
       note
     };
 
-    if (targetConn) {
-      if (targetConn.open) {
-        targetConn.send({ ...baseMsg, dataUrl: targetIsReviewer ? reviewerDataUrl : remoteDataUrl });
+    const deliverRemote = (dataUrl) => {
+      if (!targetConn && previewGen.get(d.id) !== gen) return;
+      const msg = { ...baseMsg, dataUrl };
+      if (targetConn) {
+        if (targetConn.open) targetConn.send(msg);
+      } else {
+        state.remoteConns.forEach((c) => { if (c.open) c.send(msg); });
       }
-    } else {
-      if (needRemote) {
-        const remoteMsg = { ...baseMsg, dataUrl: remoteDataUrl };
-        state.remoteConns.forEach((c) => { if (c.open) c.send(remoteMsg); });
+      if (deck) scheduleRemotePrewarm(deck, d.page);
+    };
+
+    const deliverReviewer = (dataUrl) => {
+      if (!targetConn && previewGen.get(d.id) !== gen) return;
+      const msg = { ...baseMsg, dataUrl };
+      if (targetConn) {
+        if (targetConn.open) targetConn.send(msg);
+      } else {
+        state.reviewerConns.forEach((_, c) => { if (c.open) c.send(msg); });
       }
-      if (needReviewer) {
-        const reviewerMsg = { ...baseMsg, dataUrl: reviewerDataUrl };
-        state.reviewerConns.forEach((_, c) => { if (c.open) c.send(reviewerMsg); });
+    };
+
+    // Fast path for mobile remote: 0ms synchronous send on cache hit, never blocked by HD reviewer render
+    if (needRemote) {
+      if (!deck) {
+        deliverRemote(null);
+      } else {
+        const cachedRemote = getCachedSlidePreview(deck, d.page, { hd: false });
+        if (cachedRemote) {
+          deliverRemote(cachedRemote);
+        } else {
+          renderSlidePreviewDataUrl(deck, d.page, { hd: false }).then(deliverRemote);
+        }
+      }
+    }
+
+    if (needReviewer) {
+      if (!deck) {
+        deliverReviewer(null);
+      } else {
+        const cachedReviewer = getCachedSlidePreview(deck, d.page, { hd: true });
+        if (cachedReviewer) {
+          deliverReviewer(cachedReviewer);
+        } else {
+          renderSlidePreviewDataUrl(deck, d.page, { hd: true }).then(deliverReviewer);
+        }
       }
     }
   }
@@ -2930,11 +3032,14 @@
 
     if (dataUrlChanged) {
       if (scr.dataUrl) {
-        refs.img.onload = () => applyCardPreviewTransform(id);
+        const srcChanged = refs.img.src !== scr.dataUrl;
         refs.img.classList.remove('hidden');
         refs.empty.classList.add('hidden');
-        refs.img.src = scr.dataUrl;
-        triggerFluidSlide(refs.img);
+        if (srcChanged) {
+          refs.img.onload = () => applyCardPreviewTransform(id);
+          refs.img.src = scr.dataUrl;
+          triggerFluidSlide(refs.img);
+        }
         if (refs.img.complete && refs.img.naturalWidth > 0) {
           applyCardPreviewTransform(id);
         }
@@ -4430,6 +4535,7 @@
     });
     dom.fsClose.addEventListener('click', () => {
       clearVideoLayer(dom.fsVideoLayer);
+      resetFsSlideMotion();
       closeAnimated(dom.fsModal);
     });
     dom.fsPrev.addEventListener('click', () => stepDisplay(getActiveDisplay(), -1));
@@ -4539,6 +4645,7 @@
       }
       if (e.code === 'Escape') {
         clearVideoLayer(dom.fsVideoLayer);
+        resetFsSlideMotion();
         closeAnimated(dom.fsModal);
         closeAnimated(dom.sorterModal);
         closeAnimated(dom.mobileModal);
