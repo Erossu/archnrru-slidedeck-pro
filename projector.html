@@ -223,21 +223,19 @@
         return { fitScale, fitW, fitH, drawW, drawH, left, top, panX: cx, panY: cy, zoom: z };
       }
 
-      // Snap cleanly to 1:1 or 2:1 physical monitor pixels to eliminate fractional blur
+      // Crisp DPR cap without 4K oversampling stalls on 1080p projectors
       function computeTargetDpr(stageW, stageH) {
         const dpr = Math.max(1, window.devicePixelRatio || 1);
         const physW = stageW * dpr;
         const physH = stageH * dpr;
-        const desiredMult = (dpr >= 1.8 || physW >= 2560 || physH >= 1440) ? 1 : 2;
-        const maxW = 4096;
-        const maxH = 2400;
-        const maxArea = 10000000;
+        const desiredMult = (dpr >= 1.5 || physW >= 1920 || physH >= 1080) ? 1 : 1.5;
+        const maxW = 2560;
+        const maxH = 1600;
+        const maxArea = 4200000;
         let eff = dpr * desiredMult;
         const sideCap = Math.min(maxW / Math.max(1, stageW), maxH / Math.max(1, stageH));
         const areaCap = Math.sqrt(maxArea / Math.max(1, stageW * stageH));
         eff = Math.min(eff, sideCap, areaCap);
-        if (eff >= dpr * 1.95) eff = dpr * 2;
-        else if (eff >= dpr) eff = dpr;
         return Math.max(1, eff);
       }
 
@@ -774,16 +772,24 @@
         });
       }
 
+      let pendingVideoSync = null;
+
       function syncProjectorVideos(doc, deckId, pageNum, rect) {
         const videos = (doc && isPptxDoc(doc) && rect) ? doc.getSlideVideos(pageNum) : [];
         const slideKey = videos.length ? `${deckId}:${pageNum}` : '';
         if (!videos.length) {
+          pendingVideoSync = null;
           clearProjectorVideos();
           return;
         }
         if (el.videoLayer.dataset.slideKey === slideKey) {
           positionProjectorVideos(rect);
           updateProjectorVideoHud();
+          if (pendingVideoSync && pendingVideoSync.deckId === deckId && pendingVideoSync.page === pageNum) {
+            const pSync = pendingVideoSync;
+            pendingVideoSync = null;
+            applyIncomingVideoSync(pSync);
+          }
           return;
         }
 
@@ -797,7 +803,7 @@
           if (v.posterUrl) vid.poster = v.posterUrl;
           vid.controls = true;
           vid.playsInline = true;
-          vid.preload = 'metadata';
+          vid.preload = 'auto';
           vid.dataset.videoIndex = String(idx);
           vid.dataset.nx = String(v.nx);
           vid.dataset.ny = String(v.ny);
@@ -820,41 +826,71 @@
           vid.addEventListener('pause', () => emit(false));
           vid.addEventListener('ended', () => emit(false));
           vid.addEventListener('seeked', () => emit(!vid.paused));
-          vid.addEventListener('volumechange', () => emit(!vid.paused));
+          vid.addEventListener('volumechange', () => {
+            if (suppressVideoSync) return;
+            emit(!vid.paused);
+          });
 
           el.videoLayer.appendChild(vid);
         });
 
         positionProjectorVideos(rect);
         updateProjectorVideoHud();
+        if (pendingVideoSync && pendingVideoSync.deckId === deckId && pendingVideoSync.page === pageNum) {
+          const pSync = pendingVideoSync;
+          pendingVideoSync = null;
+          applyIncomingVideoSync(pSync);
+        }
       }
 
       function applyIncomingVideoSync(msg) {
+        if (!msg) return;
         const vid = el.videoLayer.querySelector(`video[data-video-index="${msg.videoIndex || 0}"]`) || el.videoLayer.querySelector('video');
-        if (!vid) return;
+        if (!vid) {
+          // Video element not mounted yet (slide still rendering): queue until syncProjectorVideos mounts it
+          pendingVideoSync = msg;
+          return;
+        }
+        pendingVideoSync = null;
         suppressVideoSync = true;
+        let releaseTimer = null;
+        const releaseSuppress = (delay = 140) => {
+          clearTimeout(releaseTimer);
+          releaseTimer = setTimeout(() => {
+            suppressVideoSync = false;
+            updateProjectorVideoHud();
+          }, delay);
+        };
         try {
           if (typeof msg.currentTime === 'number' && Math.abs((vid.currentTime || 0) - msg.currentTime) > 0.35) {
-            vid.currentTime = msg.currentTime;
+            try { vid.currentTime = msg.currentTime; } catch (_) {}
           }
           if (typeof msg.muted === 'boolean') vid.muted = msg.muted;
           if (msg.playing) {
             const p = vid.play();
-            if (p && p.catch) {
-              p.catch(() => {
+            if (p && p.then) {
+              p.then(() => {
+                releaseSuppress(120);
+              }).catch(() => {
+                suppressVideoSync = true;
                 vid.muted = true;
-                vid.play().catch(() => {});
-                showToast('เบราว์เซอร์บล็อกเสียงอัตโนมัติ — เล่นแบบปิดเสียง (กดเปิดเสียงที่วิดีโอได้)');
+                const p2 = vid.play();
+                if (p2 && p2.finally) {
+                  p2.catch(() => {}).finally(() => releaseSuppress(160));
+                } else {
+                  releaseSuppress(160);
+                }
+                showToast('เบราว์เซอร์บล็อกเสียงอัตโนมัติ — เล่นแบบปิดเสียง (แตะที่วิดีโอเพื่อเปิดเสียง)');
               });
+            } else {
+              releaseSuppress(120);
             }
           } else {
             vid.pause();
+            releaseSuppress(120);
           }
-        } finally {
-          setTimeout(() => {
-            suppressVideoSync = false;
-            updateProjectorVideoHud();
-          }, 80);
+        } catch (_) {
+          releaseSuppress(120);
         }
       }
 
@@ -943,10 +979,21 @@
         pumpRenderQueue();
       }
 
+      let isPumpingQueue = false;
       async function pumpRenderQueue() {
-        while (queuedRender) {
-          queuedRender = null;
-          await executeForegroundRender();
+        if (isPumpingQueue) return;
+        isPumpingQueue = true;
+        try {
+          while (queuedRender) {
+            queuedRender = null;
+            await executeForegroundRender();
+          }
+        } finally {
+          isPumpingQueue = false;
+        }
+        if (queuedRender) {
+          pumpRenderQueue();
+          return;
         }
         if (Math.abs(state.zoom - 1) < 0.01 && state.deckId && state.total > 1) {
           schedulePrefetch();
@@ -1223,8 +1270,12 @@
             });
           } catch (err) {
             activeRender = null;
-            if (err && err.name === 'RenderingCancelledException') return;
+            if (err && err.name === 'RenderingCancelledException') break;
           }
+        }
+        // CRITICAL: If a foreground slide change arrived and cancelled prefetch, pump the queue now!
+        if (queuedRender && !activeRender) {
+          pumpRenderQueue();
         }
       }
 

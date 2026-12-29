@@ -979,7 +979,7 @@
       if (v.posterUrl) vid.poster = v.posterUrl;
       vid.controls = true;
       vid.playsInline = true;
-      vid.preload = 'metadata';
+      vid.preload = 'auto';
       vid.dataset.videoIndex = String(idx);
       vid.dataset.nx = String(v.nx);
       vid.dataset.ny = String(v.ny);
@@ -1000,7 +1000,7 @@
           videoIndex: idx,
           playing,
           currentTime: vid.currentTime || 0,
-          muted: !!vid.muted
+          muted: onlineProjectors.has(display.id) ? false : !!vid.muted
         };
         syncVideoToProjector(display.id, payload);
         // Mirror between main stage and fullscreen modal if both open
@@ -1013,7 +1013,10 @@
       vid.addEventListener('pause', () => emitSync(false));
       vid.addEventListener('ended', () => emitSync(false));
       vid.addEventListener('seeked', () => emitSync(!vid.paused));
-      vid.addEventListener('volumechange', () => emitSync(!vid.paused));
+      vid.addEventListener('volumechange', () => {
+        if (suppressVideoSync) return;
+        emitSync(!vid.paused);
+      });
 
       layerEl.appendChild(vid);
     });
@@ -1029,25 +1032,32 @@
     suppressVideoSync = true;
     try {
       if (typeof payload.currentTime === 'number' && Math.abs((vid.currentTime || 0) - payload.currentTime) > 0.35) {
-        vid.currentTime = payload.currentTime;
+        try { vid.currentTime = payload.currentTime; } catch (_) {}
       }
       if (typeof payload.muted === 'boolean') vid.muted = payload.muted;
       if (payload.playing) {
         const p = vid.play();
-        if (p && p.catch) p.catch(() => {});
+        if (p && p.catch) {
+          p.catch(() => {
+            suppressVideoSync = true;
+            vid.muted = true;
+            vid.play().catch(() => {});
+          });
+        }
       } else {
         vid.pause();
       }
     } finally {
-      setTimeout(() => { suppressVideoSync = false; }, 60);
+      setTimeout(() => { suppressVideoSync = false; }, 140);
     }
   }
 
   function applyIncomingVideoSync(d, payload) {
     if (d.id === state.activeDisplayId) {
-      applyVideoStateToLayer(dom.stageVideoLayer, payload);
+      const hostPayload = onlineProjectors.has(d.id) ? { ...payload, muted: true } : payload;
+      applyVideoStateToLayer(dom.stageVideoLayer, hostPayload);
       if (!dom.fsModal.classList.contains('hidden')) {
-        applyVideoStateToLayer(dom.fsVideoLayer, payload);
+        applyVideoStateToLayer(dom.fsVideoLayer, hostPayload);
       }
       updateVideoButtons(d);
     }
@@ -1060,36 +1070,38 @@
 
     const nextPlaying = !d.videoPlaying;
     let currentTime = 0;
-    let muted = false;
+    const hasProjector = onlineProjectors.has(d.id);
 
-    if (d.id === state.activeDisplayId) {
-      const layer = !dom.fsModal.classList.contains('hidden') ? dom.fsVideoLayer : dom.stageVideoLayer;
-      const vid = layer?.querySelector(`video[data-video-index="${videoIndex}"]`) || layer?.querySelector('video');
-      if (vid) {
-        currentTime = vid.currentTime || 0;
-        muted = !!vid.muted;
-        if (nextPlaying) {
-          const p = vid.play();
-          if (p && p.catch) p.catch(() => { vid.muted = true; vid.play().catch(() => {}); });
-        } else {
-          vid.pause();
-        }
-        return; // play/pause event listener handles syncing projector & remote
-      }
+    const activeLayer = (d.id === state.activeDisplayId)
+      ? (!dom.fsModal.classList.contains('hidden') ? dom.fsVideoLayer : dom.stageVideoLayer)
+      : null;
+    const activeVid = activeLayer?.querySelector(`video[data-video-index="${videoIndex}"]`) || activeLayer?.querySelector('video');
+    if (activeVid) {
+      currentTime = activeVid.currentTime || 0;
     }
 
-    // Non-active display (e.g. Display B controlled directly from phone!)
+    // Always update state and sync projector & remote immediately (never blocked by host autoplay policy)
     d.videoPlaying = nextPlaying;
-    syncVideoToProjector(d.id, {
+    const projPayload = {
       deckId: d.deckId,
       page: d.page,
       videoIndex,
       playing: nextPlaying,
       currentTime,
-      muted
-    });
+      muted: false
+    };
+    syncVideoToProjector(d.id, projPayload);
     sendRemoteState(d.id);
     if (d.id === state.activeDisplayId) updateVideoButtons(d);
+
+    // Sync local host preview layers (mute host preview when projector is active to prevent audio echo & autoplay block)
+    if (d.id === state.activeDisplayId) {
+      const hostPayload = { ...projPayload, muted: hasProjector ? true : false };
+      applyVideoStateToLayer(dom.stageVideoLayer, hostPayload);
+      if (!dom.fsModal.classList.contains('hidden')) {
+        applyVideoStateToLayer(dom.fsVideoLayer, hostPayload);
+      }
+    }
   }
 
   async function renderPdfToCanvas({ doc, deckId, pageNum, canvas, overlayCanvas, videoLayer, display, wrap, zoom, panX, panY, surround, genRef, taskRef, setRect, setOrig, drawOverlayFn, onPainted }) {
@@ -2322,10 +2334,10 @@
     };
 
     if (typeof requestIdleCallback === 'function') {
-      const id = requestIdleCallback(() => { run(); }, { timeout: 120 });
+      const id = requestIdleCallback(() => { run(); }, { timeout: 450 });
       remotePrewarmTimers.set(deck.id, { id, isIdle: true });
     } else {
-      const id = setTimeout(() => { run(); }, 35);
+      const id = setTimeout(() => { run(); }, 260);
       remotePrewarmTimers.set(deck.id, { id, isIdle: false });
     }
   }
@@ -2720,13 +2732,15 @@
       note
     };
 
+    const canSendPreview = (c) => c && c.open && ((c.dataChannel?.bufferedAmount || 0) < 262144);
+
     const deliverRemote = (dataUrl) => {
       if (!targetConn && previewGen.get(d.id) !== gen) return;
       const msg = { ...baseMsg, dataUrl };
       if (targetConn) {
-        if (targetConn.open) targetConn.send(msg);
+        if (canSendPreview(targetConn)) targetConn.send(msg);
       } else {
-        state.remoteConns.forEach((c) => { if (c.open) c.send(msg); });
+        state.remoteConns.forEach((c) => { if (canSendPreview(c)) c.send(msg); });
       }
       if (deck) scheduleRemotePrewarm(deck, d.page);
     };
@@ -2735,13 +2749,13 @@
       if (!targetConn && previewGen.get(d.id) !== gen) return;
       const msg = { ...baseMsg, dataUrl };
       if (targetConn) {
-        if (targetConn.open) targetConn.send(msg);
+        if (canSendPreview(targetConn)) targetConn.send(msg);
       } else {
-        state.reviewerConns.forEach((_, c) => { if (c.open) c.send(msg); });
+        state.reviewerConns.forEach((_, c) => { if (canSendPreview(c)) c.send(msg); });
       }
     };
 
-    // Fast path for mobile remote: 0ms synchronous send on cache hit, never blocked by HD reviewer render
+    // Fast path for mobile remote: 0ms synchronous send on cache hit; on cache miss yield 1 tick so BroadcastChannel + STATE flush first
     if (needRemote) {
       if (!deck) {
         deliverRemote(null);
@@ -2750,7 +2764,10 @@
         if (cachedRemote) {
           deliverRemote(cachedRemote);
         } else {
-          renderSlidePreviewDataUrl(deck, d.page, { hd: false }).then(deliverRemote);
+          setTimeout(() => {
+            if (!targetConn && previewGen.get(d.id) !== gen) return;
+            renderSlidePreviewDataUrl(deck, d.page, { hd: false }).then(deliverRemote);
+          }, 0);
         }
       }
     }
@@ -2763,10 +2780,23 @@
         if (cachedReviewer) {
           deliverReviewer(cachedReviewer);
         } else {
-          renderSlidePreviewDataUrl(deck, d.page, { hd: true }).then(deliverReviewer);
+          setTimeout(() => {
+            if (!targetConn && previewGen.get(d.id) !== gen) return;
+            renderSlidePreviewDataUrl(deck, d.page, { hd: true }).then(deliverReviewer);
+          }, 0);
         }
       }
     }
+  }
+
+  let remotePanStageTimer = null;
+  function scheduleHostPanZoomSync(d) {
+    syncProjector(d);
+    clearTimeout(remotePanStageTimer);
+    remotePanStageTimer = setTimeout(() => {
+      if (d.id === state.activeDisplayId) renderMainStage();
+      renderDisplayCards();
+    }, 75);
   }
 
   function handleRemoteCmd(cmd) {
@@ -2808,7 +2838,7 @@
           d.zoom = z;
           d.panX = z === 1 ? 0 : clamp(cmd.panX || 0, -maxPan, maxPan);
           d.panY = z === 1 ? 0 : clamp(cmd.panY || 0, -maxPan, maxPan);
-          onDisplayChanged(d, true, false);
+          scheduleHostPanZoomSync(d);
           break;
         }
         case 'PAN': {
@@ -2816,7 +2846,7 @@
           const maxPan = Math.max(0, (d.zoom - 1) / 2);
           d.panX = clamp(cmd.panX || 0, -maxPan, maxPan);
           d.panY = clamp(cmd.panY || 0, -maxPan, maxPan);
-          onDisplayChanged(d, true, false);
+          scheduleHostPanZoomSync(d);
           break;
         }
         case 'LASER': {
