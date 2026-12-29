@@ -2279,7 +2279,7 @@
 
     const task = (async () => {
       try {
-        const maxDim = hd ? 2048 : 320;
+        const maxDim = hd ? 2048 : 720;
         const c = document.createElement('canvas');
 
         // Fast path: reuse already-rendered stageSlideCache canvas (< 1ms downscale, zero PDF/PPTX re-render!)
@@ -2299,7 +2299,7 @@
           c.height = Math.max(1, Math.round(reusedStage.h * scale));
           const ctx = c.getContext('2d', { alpha: false });
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'low';
+          ctx.imageSmoothingQuality = 'high';
           ctx.drawImage(reusedStage.canvas, 0, 0, c.width, c.height);
         } else if (isPptxDoc(doc)) {
           const scale = Math.min(maxDim / Math.max(1, doc.slideWidth), maxDim / Math.max(1, doc.slideHeight));
@@ -2307,7 +2307,7 @@
           c.height = Math.max(1, Math.round(doc.slideHeight * scale));
           const ctx = c.getContext('2d', { alpha: false });
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = hd ? 'high' : 'low';
+          ctx.imageSmoothingQuality = 'high';
           doc.renderSlideToCanvas(p, ctx, c.width, c.height);
         } else {
           const page = await doc.getPage(p);
@@ -2318,12 +2318,12 @@
           c.height = Math.max(1, Math.round(vp.height));
           const ctx = c.getContext('2d', { alpha: false });
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = hd ? 'high' : 'low';
+          ctx.imageSmoothingQuality = 'high';
           ctx.fillStyle = '#fff';
           ctx.fillRect(0, 0, c.width, c.height);
           await page.render({ canvasContext: ctx, viewport: vp }).promise;
         }
-        // JPEG encodes 3x faster than WebP on Chrome and keeps mobile 4G payloads ~5-9 KB
+        // Crisp 720px JPEG @ 0.78 (~25-45 KB, fast encode + instant via phone PREFETCH cache)
         let dataUrl;
         if (hd) {
           dataUrl = c.toDataURL('image/webp', 0.90);
@@ -2331,7 +2331,7 @@
             dataUrl = c.toDataURL('image/jpeg', 0.92);
           }
         } else {
-          dataUrl = c.toDataURL('image/jpeg', 0.52);
+          dataUrl = c.toDataURL('image/jpeg', 0.78);
         }
         c.width = 0;
         c.height = 0;
