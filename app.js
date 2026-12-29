@@ -2265,9 +2265,29 @@
 
     const task = (async () => {
       try {
-        const maxDim = hd ? 2048 : 560;
+        const maxDim = hd ? 2048 : 420;
         const c = document.createElement('canvas');
-        if (isPptxDoc(doc)) {
+
+        // Fast path: reuse already-rendered stageSlideCache canvas (< 1ms downscale, zero PDF/PPTX re-render!)
+        let reusedStage = null;
+        if (!hd) {
+          for (const entry of stageSlideCache.values()) {
+            if (entry.deckId === deck.id && entry.page === p && entry.canvas && entry.canvas.width > 0) {
+              reusedStage = entry;
+              break;
+            }
+          }
+        }
+
+        if (reusedStage) {
+          const scale = Math.min(maxDim / Math.max(1, reusedStage.w), maxDim / Math.max(1, reusedStage.h), 1);
+          c.width = Math.max(1, Math.round(reusedStage.w * scale));
+          c.height = Math.max(1, Math.round(reusedStage.h * scale));
+          const ctx = c.getContext('2d', { alpha: false });
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'medium';
+          ctx.drawImage(reusedStage.canvas, 0, 0, c.width, c.height);
+        } else if (isPptxDoc(doc)) {
           const scale = Math.min(maxDim / Math.max(1, doc.slideWidth), maxDim / Math.max(1, doc.slideHeight));
           c.width = Math.max(1, Math.round(doc.slideWidth * scale));
           c.height = Math.max(1, Math.round(doc.slideHeight * scale));
@@ -2289,9 +2309,9 @@
           ctx.fillRect(0, 0, c.width, c.height);
           await page.render({ canvasContext: ctx, viewport: vp }).promise;
         }
-        let dataUrl = c.toDataURL('image/webp', hd ? 0.90 : 0.68);
+        let dataUrl = c.toDataURL('image/webp', hd ? 0.90 : 0.58);
         if (!dataUrl || !dataUrl.startsWith('data:image/webp')) {
-          dataUrl = c.toDataURL('image/jpeg', hd ? 0.92 : 0.70);
+          dataUrl = c.toDataURL('image/jpeg', hd ? 0.92 : 0.60);
         }
         c.width = 0;
         c.height = 0;
@@ -2732,15 +2752,24 @@
       note
     };
 
-    const canSendPreview = (c) => c && c.open && ((c.dataChannel?.bufferedAmount || 0) < 262144);
+    const sendPreviewWithRetry = (conn, msg, attempt = 0) => {
+      if (!conn || !conn.open) return;
+      if (!targetConn && previewGen.get(d.id) !== gen) return;
+      const buffered = conn.dataChannel?.bufferedAmount || 0;
+      if (buffered >= 262144 && attempt < 12) {
+        setTimeout(() => sendPreviewWithRetry(conn, msg, attempt + 1), 100);
+        return;
+      }
+      try { conn.send(msg); } catch (_) {}
+    };
 
     const deliverRemote = (dataUrl) => {
       if (!targetConn && previewGen.get(d.id) !== gen) return;
       const msg = { ...baseMsg, dataUrl };
       if (targetConn) {
-        if (canSendPreview(targetConn)) targetConn.send(msg);
+        sendPreviewWithRetry(targetConn, msg);
       } else {
-        state.remoteConns.forEach((c) => { if (canSendPreview(c)) c.send(msg); });
+        state.remoteConns.forEach((c) => sendPreviewWithRetry(c, msg));
       }
       if (deck) scheduleRemotePrewarm(deck, d.page);
     };
@@ -2749,13 +2778,13 @@
       if (!targetConn && previewGen.get(d.id) !== gen) return;
       const msg = { ...baseMsg, dataUrl };
       if (targetConn) {
-        if (canSendPreview(targetConn)) targetConn.send(msg);
+        sendPreviewWithRetry(targetConn, msg);
       } else {
-        state.reviewerConns.forEach((_, c) => { if (canSendPreview(c)) c.send(msg); });
+        state.reviewerConns.forEach((_, c) => sendPreviewWithRetry(c, msg));
       }
     };
 
-    // Fast path for mobile remote: 0ms synchronous send on cache hit; on cache miss yield 1 tick so BroadcastChannel + STATE flush first
+    // Fast path for mobile remote: 0ms synchronous send on cache hit; microtask on cache miss (immune to 1s background-tab timer throttle)
     if (needRemote) {
       if (!deck) {
         deliverRemote(null);
@@ -2764,10 +2793,10 @@
         if (cachedRemote) {
           deliverRemote(cachedRemote);
         } else {
-          setTimeout(() => {
+          Promise.resolve().then(() => {
             if (!targetConn && previewGen.get(d.id) !== gen) return;
             renderSlidePreviewDataUrl(deck, d.page, { hd: false }).then(deliverRemote);
-          }, 0);
+          });
         }
       }
     }
@@ -2780,10 +2809,10 @@
         if (cachedReviewer) {
           deliverReviewer(cachedReviewer);
         } else {
-          setTimeout(() => {
+          Promise.resolve().then(() => {
             if (!targetConn && previewGen.get(d.id) !== gen) return;
             renderSlidePreviewDataUrl(deck, d.page, { hd: true }).then(deliverReviewer);
-          }, 0);
+          });
         }
       }
     }
