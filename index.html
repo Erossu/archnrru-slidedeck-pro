@@ -36,6 +36,8 @@
         <details id="topbarMoreMenu" class="topbar-menu">
           <summary class="btn btn-ghost topbar-menu-trigger" title="เครื่องมือเพิ่มเติมและการตั้งค่าจอ">เครื่องมือ ▾</summary>
           <div class="topbar-menu-panel" role="menu">
+            <button id="btnExportReviewPdfTop" class="topbar-menu-item" type="button" role="menuitem" title="ดาวน์โหลดสไลด์พร้อมเส้นวิจารย์เป็นไฟล์ PDF ขนาดเล็ก">ดาวน์โหลด PDF คำวิจารย์</button>
+            <div class="topbar-menu-sep"></div>
             <button id="btnDetectScreens" class="topbar-menu-item" type="button" role="menuitem" title="ตรวจจับจอจริงด้วย Window Management API">ตรวจจับจอจริง</button>
             <button id="btnWakeLock" class="topbar-menu-item" type="button" role="menuitem" title="ป้องกันหน้าจอดับ">กันจอดับ</button>
             <div class="topbar-menu-sep"></div>
@@ -82,7 +84,10 @@
         </div>
         <div id="stageReviewerBar" class="stage-reviewer-bar hidden">
           <div id="stageReviewerLegend" class="rv-legend"></div>
-          <button id="btnToggleReviewerStrokes" class="btn btn-xs" type="button">ซ่อนเส้นอาจารย์</button>
+          <div class="tool-group">
+            <button id="btnExportReviewPdfBar" class="btn btn-xs btn-primary" type="button" title="ดาวน์โหลด PDF พร้อมคำวิจารย์ (บีบอัดไฟล์เล็ก)">ดาวน์โหลด PDF วิจารย์</button>
+            <button id="btnToggleReviewerStrokes" class="btn btn-xs" type="button">ซ่อนเส้นอาจารย์</button>
+          </div>
         </div>
 
         <div id="stageWrap" class="stage-wrap" tabindex="0">
@@ -290,10 +295,68 @@
       <div class="rv-modal-users">
         <div class="section-head">
           <span>อาจารย์ที่เชื่อมต่ออยู่</span>
-          <button id="btnClearAllRvStrokes" class="btn btn-xs btn-subtle-danger" type="button">ล้างเส้นอาจารย์หน้านี้</button>
+          <div class="tool-group">
+            <button id="btnExportReviewPdfModal" class="btn btn-xs btn-primary" type="button">ดาวน์โหลด PDF วิจารย์</button>
+            <button id="btnClearAllRvStrokes" class="btn btn-xs btn-subtle-danger" type="button">ล้างเส้นอาจารย์หน้านี้</button>
+          </div>
         </div>
         <div id="reviewerUserList" class="rv-user-list">
           <div class="muted-empty">ยังไม่มีอาจารย์สแกนเข้าห้อง — สแกน QR ด้านบนเพื่อเริ่มวงแก้บนสไลด์</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= EXPORT ANNOTATED COMPRESSED PDF MODAL ================= -->
+  <div id="exportPdfModal" class="modal hidden">
+    <div class="modal-card export-modal-card">
+      <div class="modal-head">
+        <span>ดาวน์โหลด PDF พร้อมคำวิจารย์ (บีบอัดไฟล์เล็ก)</span>
+        <button id="exportPdfClose" class="btn btn-xs" type="button">ปิด</button>
+      </div>
+      <div class="export-body">
+        <div id="exportDeckMeta" class="export-meta">ยังไม่ได้เลือกไฟล์</div>
+
+        <div class="export-field">
+          <div class="label-small">เลือกหน้าที่ต้องการบันทึก</div>
+          <div class="export-seg" role="radiogroup" aria-label="ขอบเขตหน้า PDF">
+            <label class="export-opt">
+              <input type="radio" name="exportScope" value="annotated" checked />
+              <span id="exportScopeAnnotatedLabel">เฉพาะหน้าที่มีเส้นวิจารย์ (0 หน้า)</span>
+            </label>
+            <label class="export-opt">
+              <input type="radio" name="exportScope" value="all" />
+              <span id="exportScopeAllLabel">ทุกหน้าในไฟล์นี้ (0 หน้า)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="export-field">
+          <div class="label-small">ระดับการบีบอัดไฟล์ PDF</div>
+          <div class="export-seg" role="radiogroup" aria-label="ระดับการบีบอัด">
+            <label class="export-opt">
+              <input type="radio" name="exportQuality" value="compact" checked />
+              <span>เล็กมาก (แนะนำ · ส่ง LINE/เมลง่าย)</span>
+            </label>
+            <label class="export-opt">
+              <input type="radio" name="exportQuality" value="balanced" />
+              <span>สมดุล (คมชัดขึ้น · ขนาดกลาง)</span>
+            </label>
+          </div>
+        </div>
+
+        <label class="export-check">
+          <input id="exportIncludePresenter" type="checkbox" checked />
+          <span>รวมเส้นปากกาที่ผู้นำเสนอวาดด้วย (ถ้าไม่ติ๊กจะรวมเฉพาะเส้นอาจารย์)</span>
+        </label>
+
+        <div id="exportProgressWrap" class="export-progress hidden">
+          <div class="export-progress-track"><div id="exportProgressFill" class="export-progress-fill"></div></div>
+          <div id="exportProgressText" class="label-small">กำลังเตรียมสร้างไฟล์...</div>
+        </div>
+
+        <div class="export-actions">
+          <button id="btnStartExportPdf" class="btn btn-primary" type="button">สร้างและดาวน์โหลด PDF</button>
         </div>
       </div>
     </div>

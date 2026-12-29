@@ -103,6 +103,20 @@
     btnOpenRvSelf: $('btnOpenRvSelf'),
     btnClearAllRvStrokes: $('btnClearAllRvStrokes'),
     reviewerUserList: $('reviewerUserList'),
+    // Export Annotated Compressed PDF
+    btnExportReviewPdfTop: $('btnExportReviewPdfTop'),
+    btnExportReviewPdfBar: $('btnExportReviewPdfBar'),
+    btnExportReviewPdfModal: $('btnExportReviewPdfModal'),
+    exportPdfModal: $('exportPdfModal'),
+    exportPdfClose: $('exportPdfClose'),
+    exportDeckMeta: $('exportDeckMeta'),
+    exportScopeAnnotatedLabel: $('exportScopeAnnotatedLabel'),
+    exportScopeAllLabel: $('exportScopeAllLabel'),
+    exportIncludePresenter: $('exportIncludePresenter'),
+    exportProgressWrap: $('exportProgressWrap'),
+    exportProgressFill: $('exportProgressFill'),
+    exportProgressText: $('exportProgressText'),
+    btnStartExportPdf: $('btnStartExportPdf'),
     toast: $('toast'),
     // Mobile Remote
     rmRoomStatus: $('rmRoomStatus'),
@@ -2465,6 +2479,289 @@
     state.reviewerConns.forEach((_, c) => { if (c.open) c.send(payload); });
   }
 
+  // ================= EXPORT ANNOTATED COMPRESSED PDF =================
+  function buildCompressedPdfBlob(pages) {
+    const enc = new TextEncoder();
+    const parts = [];
+    let byteLen = 0;
+    const pushStr = (s) => {
+      const b = enc.encode(s);
+      parts.push(b);
+      byteLen += b.length;
+    };
+    const pushBytes = (u8) => {
+      parts.push(u8);
+      byteLen += u8.length;
+    };
+
+    // PDF 1.4 binary header
+    pushStr('%PDF-1.4\n');
+    pushBytes(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
+
+    const totalObjs = 2 + pages.length * 3;
+    const offsets = new Array(totalObjs + 1).fill(0);
+
+    // 1: Catalog
+    offsets[1] = byteLen;
+    pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    // 2: Pages
+    const kids = pages.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
+    offsets[2] = byteLen;
+    pushStr(`2 0 obj\n<< /Type /Pages /Count ${pages.length} /Kids [ ${kids} ] >>\nendobj\n`);
+
+    pages.forEach((pg, i) => {
+      const pageId = 3 + i * 3;
+      const contentId = 4 + i * 3;
+      const imgId = 5 + i * 3;
+      const wPt = pg.widthPt.toFixed(2);
+      const hPt = pg.heightPt.toFixed(2);
+
+      offsets[pageId] = byteLen;
+      pushStr(
+        `${pageId} 0 obj\n` +
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${wPt} ${hPt}] ` +
+        `/Resources << /XObject << /Im0 ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\n` +
+        `endobj\n`
+      );
+
+      const contentStream = `q ${wPt} 0 0 ${hPt} 0 0 cm /Im0 Do Q\n`;
+      offsets[contentId] = byteLen;
+      pushStr(
+        `${contentId} 0 obj\n` +
+        `<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`
+      );
+
+      offsets[imgId] = byteLen;
+      pushStr(
+        `${imgId} 0 obj\n` +
+        `<< /Type /XObject /Subtype /Image /Width ${pg.widthPx} /Height ${pg.heightPx} ` +
+        `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${pg.jpegBytes.length} >>\nstream\n`
+      );
+      pushBytes(pg.jpegBytes);
+      pushStr('\nendstream\nendobj\n');
+    });
+
+    const xrefOffset = byteLen;
+    pushStr(`xref\n0 ${totalObjs + 1}\n0000000000 65535 f \n`);
+    for (let id = 1; id <= totalObjs; id++) {
+      pushStr(`${String(offsets[id]).padStart(10, '0')} 00000 n \n`);
+    }
+    pushStr(`trailer\n<< /Size ${totalObjs + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+
+    return new Blob(parts, { type: 'application/pdf' });
+  }
+
+  async function canvasToJpegBytes(canvas, quality) {
+    if (canvas.toBlob) {
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+      if (blob) {
+        const ab = await blob.arrayBuffer();
+        return new Uint8Array(ab);
+      }
+    }
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    const b64 = dataUrl.split(',')[1] || '';
+    const bin = atob(b64);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+
+  function getStrokesForExport(deckId, pageNum, includePresenter) {
+    const list = state.strokes[`${deckId}:${pageNum}`] || [];
+    if (includePresenter) return list;
+    return list.filter((st) => st.isReviewer);
+  }
+
+  function getAnnotatedPagesForDeck(deck, includePresenter) {
+    if (!deck) return [];
+    const pages = [];
+    for (let p = 1; p <= deck.pageCount; p++) {
+      if (getStrokesForExport(deck.id, p, includePresenter).length > 0) {
+        pages.push(p);
+      }
+    }
+    return pages;
+  }
+
+  function formatBytesShort(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  let isExportingPdf = false;
+
+  function refreshExportModalCounts() {
+    const d = getActiveDisplay();
+    const deck = getDeckById(d?.deckId);
+    if (!deck) return;
+    const includePresenter = !!dom.exportIncludePresenter?.checked;
+    const annotated = getAnnotatedPagesForDeck(deck, includePresenter);
+
+    dom.exportDeckMeta.textContent = `${deck.name} (${deck.pageCount} หน้า · มีเส้นวิจารย์ ${annotated.length} หน้า)`;
+    dom.exportScopeAnnotatedLabel.textContent = `เฉพาะหน้าที่มีเส้นวิจารย์ (${annotated.length} หน้า)`;
+    dom.exportScopeAllLabel.textContent = `ทุกหน้าในไฟล์นี้ (${deck.pageCount} หน้า)`;
+
+    const annotatedRadio = dom.exportPdfModal.querySelector('input[name="exportScope"][value="annotated"]');
+    const allRadio = dom.exportPdfModal.querySelector('input[name="exportScope"][value="all"]');
+    if (annotatedRadio && allRadio) {
+      annotatedRadio.disabled = annotated.length === 0;
+      if (annotated.length === 0) {
+        allRadio.checked = true;
+      }
+    }
+  }
+
+  function openExportPdfModal() {
+    const d = getActiveDisplay();
+    const deck = getDeckById(d?.deckId);
+    if (!deck || !pdfDocs.get(deck.id)) {
+      showToast('ยังไม่มีไฟล์ที่เปิดอยู่บนหน้าจอนี้');
+      return;
+    }
+    const includePresenter = !!dom.exportIncludePresenter?.checked;
+    const annotated = getAnnotatedPagesForDeck(deck, includePresenter);
+    const annotatedRadio = dom.exportPdfModal.querySelector('input[name="exportScope"][value="annotated"]');
+    const allRadio = dom.exportPdfModal.querySelector('input[name="exportScope"][value="all"]');
+    if (annotatedRadio && allRadio) {
+      if (annotated.length > 0) annotatedRadio.checked = true;
+      else allRadio.checked = true;
+    }
+    refreshExportModalCounts();
+    dom.exportProgressWrap.classList.add('hidden');
+    dom.exportProgressFill.style.width = '0%';
+    dom.btnStartExportPdf.disabled = false;
+    dom.btnStartExportPdf.textContent = 'สร้างและดาวน์โหลด PDF';
+    openAnimated(dom.exportPdfModal);
+  }
+
+  async function runExportAnnotatedPdf() {
+    if (isExportingPdf) return;
+    const d = getActiveDisplay();
+    const deck = getDeckById(d?.deckId);
+    const doc = deck ? pdfDocs.get(deck.id) : null;
+    if (!deck || !doc) {
+      showToast('ไม่พบไฟล์สำหรับส่งออก');
+      return;
+    }
+
+    const scope = dom.exportPdfModal.querySelector('input[name="exportScope"]:checked')?.value || 'all';
+    const qualityPreset = dom.exportPdfModal.querySelector('input[name="exportQuality"]:checked')?.value || 'compact';
+    const includePresenter = !!dom.exportIncludePresenter?.checked;
+
+    const targetPages = scope === 'annotated'
+      ? getAnnotatedPagesForDeck(deck, includePresenter)
+      : Array.from({ length: deck.pageCount }, (_, i) => i + 1);
+
+    if (!targetPages.length) {
+      showToast('ยังไม่มีเส้นวิจารย์ในไฟล์นี้ — เลือก "ทุกหน้าในไฟล์นี้" แทนได้');
+      return;
+    }
+
+    // Compression presets: compact (~35-75 KB/slide) vs balanced (~75-140 KB/slide)
+    const maxDim = qualityPreset === 'balanced' ? 1600 : 1280;
+    const jpegQuality = qualityPreset === 'balanced' ? 0.72 : 0.58;
+
+    isExportingPdf = true;
+    dom.btnStartExportPdf.disabled = true;
+    dom.btnStartExportPdf.textContent = 'กำลังสร้างและบีบอัด PDF...';
+    dom.exportProgressWrap.classList.remove('hidden');
+
+    const pdfPages = [];
+    const c = document.createElement('canvas');
+
+    try {
+      for (let i = 0; i < targetPages.length; i++) {
+        const p = targetPages[i];
+        const pct = Math.round(((i + 0.5) / targetPages.length) * 92);
+        dom.exportProgressFill.style.width = `${pct}%`;
+        dom.exportProgressText.textContent = `กำลังเรนเดอร์และบีบอัดหน้า ${i + 1} / ${targetPages.length} (สไลด์หน้า ${p})...`;
+        await new Promise((r) => setTimeout(r, 0));
+
+        let origW = 1280;
+        let origH = 720;
+
+        if (isPptxDoc(doc)) {
+          origW = doc.slideWidth || 1280;
+          origH = doc.slideHeight || 720;
+          const scale = Math.min(maxDim / Math.max(1, origW), maxDim / Math.max(1, origH));
+          c.width = Math.max(1, Math.round(origW * scale));
+          c.height = Math.max(1, Math.round(origH * scale));
+          const ctx = c.getContext('2d', { alpha: false });
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          doc.renderSlideToCanvas(p, ctx, c.width, c.height);
+        } else {
+          const page = await doc.getPage(p);
+          const vp0 = page.getViewport({ scale: 1 });
+          origW = vp0.width;
+          origH = vp0.height;
+          const scale = Math.min(maxDim / Math.max(1, origW), maxDim / Math.max(1, origH));
+          const vp = page.getViewport({ scale });
+          c.width = Math.max(1, Math.round(vp.width));
+          c.height = Math.max(1, Math.round(vp.height));
+          const ctx = c.getContext('2d', { alpha: false });
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, c.width, c.height);
+          await page.render({ canvasContext: ctx, viewport: vp, intent: 'display', background: '#ffffff' }).promise;
+        }
+
+        // Composite teacher & presenter annotations onto the slide canvas
+        const strokes = getStrokesForExport(deck.id, p, includePresenter);
+        if (strokes.length) {
+          const ctx = c.getContext('2d', { alpha: false });
+          drawStrokesList(ctx, { left: 0, top: 0, drawW: c.width, drawH: c.height }, strokes);
+        }
+
+        const jpegBytes = await canvasToJpegBytes(c, jpegQuality);
+        const longEdgePt = 842;
+        const ptScale = longEdgePt / Math.max(1, origW, origH);
+        pdfPages.push({
+          jpegBytes,
+          widthPx: c.width,
+          heightPx: c.height,
+          widthPt: origW * ptScale,
+          heightPt: origH * ptScale
+        });
+      }
+
+      dom.exportProgressFill.style.width = '98%';
+      dom.exportProgressText.textContent = 'กำลังรวมไฟล์ PDF บีบอัด...';
+      await new Promise((r) => setTimeout(r, 0));
+
+      const pdfBlob = buildCompressedPdfBlob(pdfPages);
+      const baseName = String(deck.name || 'slides').replace(/\.(pdf|pptx)$/i, '');
+      const suffix = scope === 'annotated' ? 'review-annotated' : 'review-all';
+      const fileName = `${baseName}-${suffix}.pdf`;
+
+      const dlUrl = URL.createObjectURL(pdfBlob);
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(dlUrl), 15000);
+
+      dom.exportProgressFill.style.width = '100%';
+      closeAnimated(dom.exportPdfModal);
+      showToast(`ดาวน์โหลด PDF แล้ว (${formatBytesShort(pdfBlob.size)} · ${pdfPages.length} หน้า)`, { duration: 3600 });
+    } catch (err) {
+      console.error('[Export PDF]', err);
+      showToast('สร้างไฟล์ PDF ไม่สำเร็จ กรุณาลองใหม่');
+    } finally {
+      c.width = 0;
+      c.height = 0;
+      isExportingPdf = false;
+      dom.btnStartExportPdf.disabled = false;
+      dom.btnStartExportPdf.textContent = 'สร้างและดาวน์โหลด PDF';
+    }
+  }
+
   function broadcastStrokesToReviewers(d, targetConn, pageOverride) {
     if (!d) return;
     if (!state.reviewerConns.size && !targetConn) return;
@@ -4770,6 +5067,18 @@
       });
     }
 
+    dom.btnExportReviewPdfTop?.addEventListener('click', openExportPdfModal);
+    dom.btnExportReviewPdfBar?.addEventListener('click', openExportPdfModal);
+    dom.btnExportReviewPdfModal?.addEventListener('click', () => {
+      closeAnimated(dom.reviewerModal);
+      openExportPdfModal();
+    });
+    dom.exportPdfClose?.addEventListener('click', () => {
+      if (!isExportingPdf) closeAnimated(dom.exportPdfModal);
+    });
+    dom.exportIncludePresenter?.addEventListener('change', refreshExportModalCounts);
+    dom.btnStartExportPdf?.addEventListener('click', runExportAnnotatedPdf);
+
     // Global keyboard shortcuts (e.code works on Thai keyboard)
     window.addEventListener('keydown', (e) => {
       if (!dom.remoteApp.classList.contains('hidden') || !dom.reviewerApp.classList.contains('hidden')) return;
@@ -4788,6 +5097,7 @@
         closeAnimated(dom.sorterModal);
         closeAnimated(dom.mobileModal);
         closeAnimated(dom.reviewerModal);
+        if (!isExportingPdf) closeAnimated(dom.exportPdfModal);
         return;
       }
       if (e.code === 'ArrowRight' || e.code === 'Space' || e.code === 'PageDown') {
