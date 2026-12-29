@@ -1890,14 +1890,14 @@
   // ================= DISPLAY ACTIONS =================
   function onDisplayChanged(d, reRenderStage = true, imageChanged = true) {
     syncProjector(d);
+    sendRemoteState(d.id);
+    if (imageChanged) scheduleRemotePreview(d.id);
     renderDisplayCards();
     if (d.id === state.activeDisplayId) {
       if (reRenderStage) renderMainStage();
       else updateStageToolbar();
       renderSlidePlaylist();
     }
-    sendRemoteState(d.id);
-    if (imageChanged) scheduleRemotePreview(d.id);
   }
 
   function refreshActiveViews() {
@@ -2279,7 +2279,7 @@
 
     const task = (async () => {
       try {
-        const maxDim = hd ? 2048 : 420;
+        const maxDim = hd ? 2048 : 320;
         const c = document.createElement('canvas');
 
         // Fast path: reuse already-rendered stageSlideCache canvas (< 1ms downscale, zero PDF/PPTX re-render!)
@@ -2299,7 +2299,7 @@
           c.height = Math.max(1, Math.round(reusedStage.h * scale));
           const ctx = c.getContext('2d', { alpha: false });
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'medium';
+          ctx.imageSmoothingQuality = 'low';
           ctx.drawImage(reusedStage.canvas, 0, 0, c.width, c.height);
         } else if (isPptxDoc(doc)) {
           const scale = Math.min(maxDim / Math.max(1, doc.slideWidth), maxDim / Math.max(1, doc.slideHeight));
@@ -2307,7 +2307,7 @@
           c.height = Math.max(1, Math.round(doc.slideHeight * scale));
           const ctx = c.getContext('2d', { alpha: false });
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = hd ? 'high' : 'medium';
+          ctx.imageSmoothingQuality = hd ? 'high' : 'low';
           doc.renderSlideToCanvas(p, ctx, c.width, c.height);
         } else {
           const page = await doc.getPage(p);
@@ -2318,14 +2318,20 @@
           c.height = Math.max(1, Math.round(vp.height));
           const ctx = c.getContext('2d', { alpha: false });
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = hd ? 'high' : 'medium';
+          ctx.imageSmoothingQuality = hd ? 'high' : 'low';
           ctx.fillStyle = '#fff';
           ctx.fillRect(0, 0, c.width, c.height);
           await page.render({ canvasContext: ctx, viewport: vp }).promise;
         }
-        let dataUrl = c.toDataURL('image/webp', hd ? 0.90 : 0.58);
-        if (!dataUrl || !dataUrl.startsWith('data:image/webp')) {
-          dataUrl = c.toDataURL('image/jpeg', hd ? 0.92 : 0.60);
+        // JPEG encodes 3x faster than WebP on Chrome and keeps mobile 4G payloads ~5-9 KB
+        let dataUrl;
+        if (hd) {
+          dataUrl = c.toDataURL('image/webp', 0.90);
+          if (!dataUrl || !dataUrl.startsWith('data:image/webp')) {
+            dataUrl = c.toDataURL('image/jpeg', 0.92);
+          }
+        } else {
+          dataUrl = c.toDataURL('image/jpeg', 0.52);
         }
         c.width = 0;
         c.height = 0;
@@ -2341,6 +2347,39 @@
 
     inFlight.set(cacheKey, task);
     return task;
+  }
+
+  const remoteSentKeys = new WeakMap(); // conn -> Set<`${deckId}:${page}`>
+  function markRemoteSentKey(conn, key) {
+    if (!conn || !key) return;
+    let set = remoteSentKeys.get(conn);
+    if (!set) {
+      set = new Set();
+      remoteSentKeys.set(conn, set);
+    }
+    set.add(key);
+    if (set.size > 48) {
+      const first = set.values().next().value;
+      if (first) set.delete(first);
+    }
+  }
+  function hasRemoteSentKey(conn, key) {
+    const set = conn ? remoteSentKeys.get(conn) : null;
+    return !!(set && set.has(key));
+  }
+
+  function pushPrefetchToRemotes(deckId, pageNum, dataUrl) {
+    if (!dataUrl || !state.remoteConns.size) return;
+    const key = `${deckId}:${pageNum}`;
+    const msg = { type: 'PREFETCH', deckId, page: pageNum, dataUrl };
+    state.remoteConns.forEach((c) => {
+      if (!c.open || hasRemoteSentKey(c, key)) return;
+      if ((c.dataChannel?.bufferedAmount || 0) >= 65536) return;
+      try {
+        c.send(msg);
+        markRemoteSentKey(c, key);
+      } catch (_) {}
+    });
   }
 
   function scheduleRemotePrewarm(deck, currentPage) {
@@ -2361,17 +2400,16 @@
       remotePrewarmTimers.delete(deck.id);
       for (const p of targets) {
         if (!state.remoteConns.size || !pdfDocs.has(deck.id)) return;
-        const key = `${deck.id}:${p}`;
-        if (remotePreviewCache.has(key) || remotePreviewInFlight.has(key)) continue;
-        await renderSlidePreviewDataUrl(deck, p, { hd: false });
+        const dataUrl = await renderSlidePreviewDataUrl(deck, p, { hd: false });
+        if (dataUrl) pushPrefetchToRemotes(deck.id, p, dataUrl);
       }
     };
 
     if (typeof requestIdleCallback === 'function') {
-      const id = requestIdleCallback(() => { run(); }, { timeout: 450 });
+      const id = requestIdleCallback(() => { run(); }, { timeout: 300 });
       remotePrewarmTimers.set(deck.id, { id, isIdle: true });
     } else {
-      const id = setTimeout(() => { run(); }, 260);
+      const id = setTimeout(() => { run(); }, 180);
       remotePrewarmTimers.set(deck.id, { id, isIdle: false });
     }
   }
@@ -2982,6 +3020,7 @@
     return {
       type: 'STATE',
       displayId: d.id,
+      deckId: deck ? deck.id : null,
       page: deck ? d.page : 0,
       total: deck ? deck.pageCount : 0,
       zoom: d.zoom,
@@ -3031,12 +3070,12 @@
     const needReviewer = targetConn ? targetIsReviewer : state.reviewerConns.size > 0;
 
     const hasVideo = getSlideVideosForDisplay(d).length > 0;
-    const baseMsg = {
+    const slideKey = deck ? `${deck.id}:${d.page}` : '';
+    const remoteBaseMsg = {
       type: 'PREVIEW',
       displayId: d.id,
       deckId: deck ? deck.id : null,
       page: deck ? d.page : 0,
-      hostPage: deck ? d.page : 0,
       total: deck ? deck.pageCount : 0,
       zoom: d.zoom,
       panX: d.panX,
@@ -3045,35 +3084,46 @@
       black: d.black,
       hasVideo,
       videoPlaying: hasVideo && !!d.videoPlaying,
-      strokes: deck ? (state.strokes[strokeKey(d)] || []) : [],
       note
     };
+    const reviewerBaseMsg = {
+      ...remoteBaseMsg,
+      hostPage: deck ? d.page : 0,
+      strokes: deck ? (state.strokes[strokeKey(d)] || []) : []
+    };
 
-    const sendPreviewWithRetry = (conn, msg, attempt = 0) => {
+    const sendPreviewWithRetry = (conn, msg, sentKey = '', attempt = 0) => {
       if (!conn || !conn.open) return;
       if (!targetConn && previewGen.get(d.id) !== gen) return;
       const buffered = conn.dataChannel?.bufferedAmount || 0;
       if (buffered >= 262144 && attempt < 12) {
-        setTimeout(() => sendPreviewWithRetry(conn, msg, attempt + 1), 100);
+        setTimeout(() => sendPreviewWithRetry(conn, msg, sentKey, attempt + 1), 100);
         return;
       }
-      try { conn.send(msg); } catch (_) {}
+      try {
+        conn.send(msg);
+        if (sentKey) markRemoteSentKey(conn, sentKey);
+      } catch (_) {}
     };
 
     const deliverRemote = (dataUrl) => {
       if (!targetConn && previewGen.get(d.id) !== gen) return;
-      const msg = { ...baseMsg, dataUrl };
+      const msg = { ...remoteBaseMsg, dataUrl };
       if (targetConn) {
-        sendPreviewWithRetry(targetConn, msg);
+        sendPreviewWithRetry(targetConn, msg, dataUrl ? slideKey : '');
       } else {
-        state.remoteConns.forEach((c) => sendPreviewWithRetry(c, msg));
+        state.remoteConns.forEach((c) => {
+          // If phone already received this exact slide via PREFETCH or earlier PREVIEW, STATE already updated it in 0ms!
+          if (dataUrl && slideKey && hasRemoteSentKey(c, slideKey)) return;
+          sendPreviewWithRetry(c, msg, dataUrl ? slideKey : '');
+        });
       }
       if (deck) scheduleRemotePrewarm(deck, d.page);
     };
 
     const deliverReviewer = (dataUrl) => {
       if (!targetConn && previewGen.get(d.id) !== gen) return;
-      const msg = { ...baseMsg, dataUrl };
+      const msg = { ...reviewerBaseMsg, dataUrl };
       if (targetConn) {
         sendPreviewWithRetry(targetConn, msg);
       } else {
@@ -3081,19 +3131,25 @@
       }
     };
 
-    // Fast path for mobile remote: 0ms synchronous send on cache hit; microtask on cache miss (immune to 1s background-tab timer throttle)
+    // Fast path for mobile remote: 0ms synchronous send on cache hit; microtask on cache miss
     if (needRemote) {
       if (!deck) {
         deliverRemote(null);
       } else {
-        const cachedRemote = getCachedSlidePreview(deck, d.page, { hd: false });
-        if (cachedRemote) {
-          deliverRemote(cachedRemote);
+        const allAlreadyHave = !targetConn && state.remoteConns.size > 0 &&
+          Array.from(state.remoteConns).every((c) => hasRemoteSentKey(c, slideKey));
+        if (allAlreadyHave) {
+          scheduleRemotePrewarm(deck, d.page);
         } else {
-          Promise.resolve().then(() => {
-            if (!targetConn && previewGen.get(d.id) !== gen) return;
-            renderSlidePreviewDataUrl(deck, d.page, { hd: false }).then(deliverRemote);
-          });
+          const cachedRemote = getCachedSlidePreview(deck, d.page, { hd: false });
+          if (cachedRemote) {
+            deliverRemote(cachedRemote);
+          } else {
+            Promise.resolve().then(() => {
+              if (!targetConn && previewGen.get(d.id) !== gen) return;
+              renderSlidePreviewDataUrl(deck, d.page, { hd: false }).then(deliverRemote);
+            });
+          }
         }
       }
     }
@@ -3427,7 +3483,6 @@
         if (srcChanged) {
           refs.img.onload = () => applyCardPreviewTransform(id);
           refs.img.src = scr.dataUrl;
-          triggerFluidSlide(refs.img);
         }
         if (refs.img.complete && refs.img.naturalWidth > 0) {
           applyCardPreviewTransform(id);
@@ -3726,7 +3781,7 @@
         if (Math.abs(dx) > 46 && Math.abs(dx) > Math.abs(dy) * 1.25) {
           selectThisCard();
           buzz();
-          sendRemote({ type: 'STEP', delta: dx < 0 ? 1 : -1 }, id);
+          optimisticRemoteStep(dx < 0 ? 1 : -1, id);
         } else if (!didMove) {
           selectThisCard();
         }
@@ -3842,8 +3897,25 @@
           dom.rmRoomStatus.classList.add('ok');
           dom.rmReconnectBtn.classList.add('hidden');
         });
+        const remoteClientImgCache = new Map(); // `${deckId}:${page}` -> dataUrl
+        const putClientImgCache = (deckId, page, dataUrl) => {
+          if (!deckId || !page || !dataUrl) return;
+          const k = `${deckId}:${page}`;
+          remoteClientImgCache.delete(k);
+          remoteClientImgCache.set(k, dataUrl);
+          if (remoteClientImgCache.size > 48) {
+            const first = remoteClientImgCache.keys().next().value;
+            if (first) remoteClientImgCache.delete(first);
+          }
+        };
+        state.remoteClient.imgCache = remoteClientImgCache;
+
         conn.on('data', (msg) => {
           if (!msg || !msg.type) return;
+          if (msg.type === 'PREFETCH') {
+            putClientImgCache(msg.deckId, msg.page, msg.dataUrl);
+            return;
+          }
           if (msg.type === 'META') {
             state.remoteClient.displays = msg.displays && msg.displays.length ? msg.displays : ['A', 'B'];
             if (!state.remoteTarget || (!state.remoteClient.displays.includes(state.remoteTarget) && state.remoteTarget !== 'ALL')) {
@@ -3860,6 +3932,7 @@
               syncRemoteScreenCards();
             }
             const scr = ensureRemoteScreenState(id);
+            if (msg.deckId !== undefined) scr.deckId = msg.deckId;
             scr.page = msg.page || 0;
             scr.total = msg.total || 0;
             scr.locked = !!msg.locked;
@@ -3878,9 +3951,19 @@
               scr.panY = scr.zoom === 1 ? 0 : clamp(msg.panY || 0, -maxPan, maxPan);
             }
 
-            const hasNewImage = msg.type === 'PREVIEW';
-            if (hasNewImage) {
+            let hasNewImage = false;
+            if (msg.type === 'PREVIEW') {
               scr.dataUrl = msg.dataUrl || null;
+              if (scr.deckId && scr.page && scr.dataUrl) {
+                putClientImgCache(scr.deckId, scr.page, scr.dataUrl);
+              }
+              hasNewImage = true;
+            } else if (scr.deckId && scr.page) {
+              const cachedUrl = remoteClientImgCache.get(`${scr.deckId}:${scr.page}`);
+              if (cachedUrl && cachedUrl !== scr.dataUrl) {
+                scr.dataUrl = cachedUrl;
+                hasNewImage = true;
+              }
             }
             updateRemoteCardView(id, hasNewImage);
           }
@@ -3901,6 +3984,31 @@
     } catch (_) {
       dom.rmJoinError.textContent = 'โหลดระบบเชื่อมต่อไม่สำเร็จ';
     }
+  }
+
+  function optimisticRemoteStep(delta, explicitTarget) {
+    sendRemote({ type: 'STEP', delta }, explicitTarget);
+    const cache = state.remoteClient.imgCache;
+    if (!cache) return;
+    const tgt = explicitTarget || state.remoteTarget;
+    const ids = tgt === 'ALL' ? (state.remoteClient.displays || []) : [tgt];
+    ids.forEach((id) => {
+      const scr = state.remoteClient.screens[id];
+      if (!scr || scr.locked || !scr.deckId || !scr.total) return;
+      const nextPage = clamp((scr.page || 1) + delta, 1, scr.total);
+      if (nextPage === scr.page) return;
+      scr.page = nextPage;
+      scr.zoom = 1;
+      scr.panX = 0;
+      scr.panY = 0;
+      const cachedUrl = cache.get(`${scr.deckId}:${nextPage}`);
+      if (cachedUrl) {
+        scr.dataUrl = cachedUrl;
+        updateRemoteCardView(id, true);
+      } else {
+        updateRemoteCardView(id, false);
+      }
+    });
   }
 
   function bindRemoteControls() {
@@ -3958,8 +4066,8 @@
       });
     });
 
-    dom.rmPrev.addEventListener('click', () => { buzz(); sendRemote({ type: 'STEP', delta: -1 }); });
-    dom.rmNext.addEventListener('click', () => { buzz(); sendRemote({ type: 'STEP', delta: 1 }); });
+    dom.rmPrev.addEventListener('click', () => { buzz(); optimisticRemoteStep(-1); });
+    dom.rmNext.addEventListener('click', () => { buzz(); optimisticRemoteStep(1); });
     dom.rmLock.addEventListener('click', () => { buzz(); sendRemote({ type: 'LOCK' }); });
 
     // Re-apply preview transforms cleanly on orientation/viewport resize
