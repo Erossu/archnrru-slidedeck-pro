@@ -305,11 +305,44 @@
     }, 180);
   }
 
-  function showToast(msg) {
-    dom.toast.textContent = msg;
+  function parseRoomCode(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    try {
+      if (/^https?:\/\//i.test(str) || str.includes('?')) {
+        const u = new URL(str.startsWith('http') ? str : `https://x.local/${str.replace(/^\/+/, '')}`);
+        const q = u.searchParams.get('remote') || u.searchParams.get('review') || '';
+        if (q) return q.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6);
+      }
+    } catch (_) {}
+    return str.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6);
+  }
+
+  function showToast(msg, opts = null) {
+    dom.toast.innerHTML = '';
+    const span = document.createElement('span');
+    span.textContent = msg;
+    dom.toast.appendChild(span);
+
+    const hasAction = !!(opts && opts.actionLabel && typeof opts.onAction === 'function');
+    dom.toast.classList.toggle('has-action', hasAction);
+    if (hasAction) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action';
+      btn.textContent = opts.actionLabel;
+      btn.addEventListener('click', () => {
+        clearTimeout(toastTimer);
+        closeAnimated(dom.toast);
+        opts.onAction();
+      }, { once: true });
+      dom.toast.appendChild(btn);
+    }
+
     openAnimated(dom.toast);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => closeAnimated(dom.toast), 2200);
+    const dur = (opts && Number.isFinite(opts.duration)) ? opts.duration : (hasAction ? 4200 : 2200);
+    toastTimer = setTimeout(() => closeAnimated(dom.toast), dur);
   }
 
   function getActiveDisplay() {
@@ -3424,11 +3457,12 @@
   }
 
   async function connectRemoteClient(code) {
-    const room = (code || '').trim().toUpperCase();
+    const room = parseRoomCode(code);
     if (room.length < 4) {
-      dom.rmJoinError.textContent = 'กรุณากรอกรหัสห้องให้ครบ';
+      dom.rmJoinError.textContent = 'กรุณากรอกรหัสห้อง 6 หลัก หรือวางลิงก์ห้อง';
       return;
     }
+    dom.rmJoinInput.value = room;
     state.remoteClient.lastRoom = room;
     dom.rmJoinError.textContent = '';
     dom.rmRoomStatus.textContent = 'กำลังเชื่อมต่อ...';
@@ -3840,11 +3874,12 @@
   }
 
   async function connectReviewerClient(code, teacherName) {
-    const room = (code || '').trim().toUpperCase();
+    const room = parseRoomCode(code);
     if (room.length < 4) {
-      dom.rvJoinError.textContent = 'กรุณากรอกรหัสห้องให้ครบ';
+      dom.rvJoinError.textContent = 'กรุณากรอกรหัสห้อง 6 หลัก หรือวางลิงก์ห้อง';
       return;
     }
+    dom.rvJoinInput.value = room;
     const rv = state.reviewerClient;
     rv.lastRoom = room;
     dom.rvJoinError.textContent = '';
@@ -4446,12 +4481,23 @@
     dom.btnClearAllRvStrokes.addEventListener('click', () => {
       const d = getActiveDisplay();
       const key = strokeKey(d);
-      if (key && state.strokes[key]) {
+      if (key && state.strokes[key]?.some((st) => st.isReviewer)) {
+        const prevStrokes = state.strokes[key].slice();
         state.strokes[key] = state.strokes[key].filter((st) => !st.isReviewer);
         scheduleActiveOverlayDraw();
         syncProjector(d);
         broadcastStrokesToReviewers(d);
-        showToast('ล้างเส้นวงแก้ของอาจารย์หน้านี้แล้ว');
+        showToast('ล้างเส้นวงแก้ของอาจารย์หน้านี้แล้ว', {
+          actionLabel: 'เลิกทำ',
+          duration: 4200,
+          onAction: () => {
+            state.strokes[key] = prevStrokes;
+            scheduleActiveOverlayDraw();
+            syncProjector(d);
+            broadcastStrokesToReviewers(d);
+            showToast('กู้คืนเส้นวงแก้ของอาจารย์แล้ว');
+          }
+        });
       }
     });
     dom.btnToggleReviewerStrokes.addEventListener('click', () => {
@@ -4520,11 +4566,44 @@
     });
     dom.btnClearDraw.addEventListener('click', () => {
       const d = getActiveDisplay();
-      delete state.strokes[strokeKey(d)];
+      const key = strokeKey(d);
+      const prevStrokes = key && state.strokes[key]?.length ? state.strokes[key].slice() : null;
+      if (!prevStrokes) return;
+      delete state.strokes[key];
       scheduleActiveOverlayDraw();
       syncProjector(d);
       broadcastStrokesToReviewers(d);
+      showToast('ล้างเส้นหน้านี้แล้ว', {
+        actionLabel: 'เลิกทำ',
+        duration: 4200,
+        onAction: () => {
+          state.strokes[key] = prevStrokes;
+          scheduleActiveOverlayDraw();
+          syncProjector(d);
+          broadcastStrokesToReviewers(d);
+          showToast('กู้คืนเส้นแล้ว');
+        }
+      });
     });
+
+    const topbarMoreMenu = $('topbarMoreMenu');
+    if (topbarMoreMenu) {
+      topbarMoreMenu.addEventListener('click', (e) => {
+        if (e.target.closest('.topbar-menu-item')) {
+          topbarMoreMenu.removeAttribute('open');
+        }
+      });
+      document.addEventListener('pointerdown', (e) => {
+        if (topbarMoreMenu.open && !topbarMoreMenu.contains(e.target)) {
+          topbarMoreMenu.removeAttribute('open');
+        }
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && topbarMoreMenu.open) {
+          topbarMoreMenu.removeAttribute('open');
+        }
+      });
+    }
 
     dom.btnLock.addEventListener('click', () => { const d = getActiveDisplay(); d.locked = !d.locked; onDisplayChanged(d, false, false); });
 
